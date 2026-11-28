@@ -47,6 +47,12 @@ extern WiFiAuthMode securityTypeToAuthMode(uint8_t type);
 extern void startWifiTask();
 extern void handleRtwEvent(uint16_t event, const char *data, int len, int flags);
 
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+bool stationJoinPending();
+#else
+static constexpr bool stationJoinPending() { return false; }
+#endif
+
 #define WLAN0_NETIF &xnetif[RTW_STA_INTERFACE]
 #define WLAN1_NETIF &xnetif[RTW_AP_INTERFACE]
 

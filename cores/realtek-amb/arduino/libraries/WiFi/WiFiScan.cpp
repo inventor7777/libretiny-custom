@@ -36,6 +36,8 @@ static rtw_result_t scanHandler(rtw_scan_handler_result_t *result) {
 }
 
 int16_t WiFiClass::scanNetworks(bool async, bool showHidden, bool passive, uint32_t maxMsPerChannel, uint8_t channel) {
+	if (stationJoinPending())
+		return WIFI_SCAN_FAILED;
 	if (scan && scan->running)
 		return WIFI_SCAN_RUNNING;
 	if (getMode() == WIFI_MODE_NULL)

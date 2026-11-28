@@ -3,6 +3,47 @@
 #include "WiFiPrivate.h"
 #include <libretiny.h>
 
+static bool connectStation(WiFiClass *cls, const uint8_t *bssid, EventInfo &eventInfo);
+
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+#include <atomic>
+
+static std::atomic<bool> joinPending{false};
+
+struct StationJoin {
+	WiFiClass *wifi;
+	bool hasBssid;
+	uint8_t bssid[ETH_ALEN];
+};
+
+static StationJoin stationJoin;
+
+bool stationJoinPending() {
+	return joinPending.load();
+}
+
+static void runStationJoin(void *arg) {
+	const StationJoin &join = *static_cast<StationJoin *>(arg);
+	const uint8_t *bssid = join.hasBssid ? join.bssid : nullptr;
+	EventInfo eventInfo = {};
+	bool connected = connectStation(join.wifi, bssid, eventInfo);
+	EventId event = ARDUINO_EVENT_WIFI_STA_GOT_IP;
+	if (!connected) {
+		auto &failure = eventInfo.wifi_sta_disconnected;
+		const char *ssid = static_cast<WiFiData *>(join.wifi->data)->sta.ssid;
+		failure.ssid_len = strlen(ssid);
+		memcpy(failure.ssid, ssid, failure.ssid_len);
+		if (bssid)
+			memcpy(failure.bssid, bssid, ETH_ALEN);
+		failure.reason = WIFI_REASON_CONNECTION_FAIL;
+		event = ARDUINO_EVENT_WIFI_STA_DISCONNECTED;
+	}
+	joinPending.store(false);
+	wifi_indication(WIFI_EVENT_CONNECT, (char *)&eventInfo, event, -2);
+	vTaskDelete(nullptr);
+}
+#endif
+
 WiFiStatus WiFiClass::begin(
 	const char *ssid,
 	const char *passphrase,
@@ -10,6 +51,8 @@ WiFiStatus WiFiClass::begin(
 	const uint8_t *bssid,
 	bool connect
 ) {
+	if (stationJoinPending())
+		return WL_CONNECT_FAILED;
 	if (!enableSTA(true))
 		return WL_CONNECT_FAILED;
 	if (!validate(ssid, passphrase))
@@ -18,20 +61,44 @@ WiFiStatus WiFiClass::begin(
 	LT_HEAP_I();
 
 	WiFiNetworkInfo &info = DATA->sta;
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+	const bool restoring = info.ssid == ssid;
+#endif
 	if (info.ssid != ssid)
 		// free network info, if not called from restoreSTAConfig()
 		resetNetworkInfo(info);
 
 	if (info.ssid != ssid)
 		info.ssid = strdup(ssid);
+	if (!info.ssid)
+		return WL_CONNECT_FAILED;
 	info.channel = channel;
 	info.auth	 = RTW_SECURITY_OPEN;
 
 	if (passphrase) {
 		if (info.password != passphrase)
 			info.password = strdup(passphrase);
+		if (!info.password)
+			return WL_CONNECT_FAILED;
 		info.auth = RTW_SECURITY_WPA2_AES_PSK;
 	}
+
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+	if (!restoring) {
+		stationJoin.wifi = this;
+		stationJoin.hasBssid = bssid != nullptr;
+		if (bssid)
+			memcpy(stationJoin.bssid, bssid, ETH_ALEN);
+		joinPending.store(true);
+		if (xTaskCreate(runStationJoin, "wifijoin", 1024, &stationJoin, tskIDLE_PRIORITY + 1, nullptr) == pdPASS) {
+			// ESPHome's LibreTiny backend expects WL_CONNECTED when the request starts.
+			return WL_CONNECTED;
+		}
+		joinPending.store(false);
+		LT_EM(WIFI, "Failed to create WiFi join task");
+		return WL_CONNECT_FAILED;
+	}
+#endif
 
 	if (reconnect(bssid))
 		return WL_CONNECTED;
@@ -40,6 +107,8 @@ WiFiStatus WiFiClass::begin(
 }
 
 bool WiFiClass::config(IPAddress localIP, IPAddress gateway, IPAddress subnet, IPAddress dns1, IPAddress dns2) {
+	if (stationJoinPending())
+		return false;
 	if (!enableSTA(true))
 		return false;
 	WiFiNetworkInfo &info = DATA->sta;
@@ -75,10 +144,20 @@ static void set_pscan_channel(uint8_t channel, bool enable) {
 }
 
 bool WiFiClass::reconnect(const uint8_t *bssid) {
+	if (stationJoinPending())
+		return false;
+	EventInfo eventInfo = {};
+	if (!connectStation(this, bssid, eventInfo))
+		return false;
+	wifi_indication(WIFI_EVENT_CONNECT, (char *)&eventInfo, ARDUINO_EVENT_WIFI_STA_GOT_IP, -2);
+	return true;
+}
+
+static bool connectStation(WiFiClass *cls, const uint8_t *bssid, EventInfo &eventInfo) {
 	int ret;
 	uint8_t dhcpRet;
-	WiFiNetworkInfo &info = DATA->sta;
-	EventInfo *eventInfo  = nullptr;
+	WiFiNetworkInfo &info = cDATA->sta;
+	int passwordLength = info.password ? strlen(info.password) : 0;
 
 	LT_IM(WIFI, "Connecting to %s (bssid=%p)", info.ssid, bssid);
 	DIAG_PRINTF_DISABLE();
@@ -94,14 +173,16 @@ bool WiFiClass::reconnect(const uint8_t *bssid) {
 			(rtw_security_t)info.auth,
 			info.password,
 			strlen(info.ssid),
-			strlen(info.password),
+			passwordLength,
 			-1,
 			NULL
 		);
 	} else {
 		if (info.bssid != bssid) {
-			free(info.bssid);
-			info.bssid = (uint8_t *)malloc(ETH_ALEN);
+			if (!info.bssid)
+				info.bssid = (uint8_t *)malloc(ETH_ALEN);
+			if (!info.bssid)
+				goto error;
 			memcpy(info.bssid, bssid, ETH_ALEN);
 		}
 		// If we have both BSSID and channel, use partial scan for faster connection
@@ -115,7 +196,7 @@ bool WiFiClass::reconnect(const uint8_t *bssid) {
 			info.password,
 			ETH_ALEN,
 			strlen(info.ssid),
-			strlen(info.password),
+			passwordLength,
 			-1,
 			NULL
 		);
@@ -134,7 +215,7 @@ bool WiFiClass::reconnect(const uint8_t *bssid) {
 	}
 
 	// Run DHCP only if not using static IP configuration
-	if (!DATA->sta.localIP) {
+	if (!info.localIP) {
 		dhcpRet = LwIP_DHCP(0, DHCP_START);
 		// Feed watchdog after DHCP
 		lt_wdt_feed();
@@ -146,17 +227,10 @@ bool WiFiClass::reconnect(const uint8_t *bssid) {
 	}
 
 	LT_HEAP_I();
-	eventInfo							   = (EventInfo *)calloc(1, sizeof(EventInfo));
-	eventInfo->got_ip.if_index			   = 0;
-	eventInfo->got_ip.esp_netif			   = NULL;
-	eventInfo->got_ip.ip_info.ip.addr	   = localIP();
-	eventInfo->got_ip.ip_info.gw.addr	   = gatewayIP();
-	eventInfo->got_ip.ip_info.netmask.addr = subnetMask();
-	eventInfo->got_ip.ip_changed		   = true;
-	// pass the event through the queue
-	wifi_indication(WIFI_EVENT_CONNECT, (char *)eventInfo, ARDUINO_EVENT_WIFI_STA_GOT_IP, -2);
-	// free memory as wifi_indication creates a copy
-	free(eventInfo);
+	eventInfo.got_ip.ip_info.ip.addr	   = cls->localIP();
+	eventInfo.got_ip.ip_info.gw.addr	   = cls->gatewayIP();
+	eventInfo.got_ip.ip_info.netmask.addr = cls->subnetMask();
+	eventInfo.got_ip.ip_changed		   = true;
 
 	DIAG_PRINTF_ENABLE();
 	return true;
@@ -166,6 +240,8 @@ error:
 }
 
 bool WiFiClass::disconnect(bool wifiOff) {
+	if (stationJoinPending())
+		return false;
 	free(DATA->sta.ssid);
 	DATA->sta.ssid = NULL;
 	int ret		   = wifi_disconnect();

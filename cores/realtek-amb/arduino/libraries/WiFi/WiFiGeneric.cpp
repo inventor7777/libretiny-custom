@@ -9,6 +9,8 @@ int32_t WiFiClass::channel() {
 }
 
 bool WiFiClass::modePriv(WiFiMode mode, WiFiModeAction sta, WiFiModeAction ap) {
+	if (stationJoinPending())
+		return false;
 	DIAG_PRINTF_DISABLE();
 	startWifiTask();
 
@@ -24,6 +26,12 @@ bool WiFiClass::modePriv(WiFiMode mode, WiFiModeAction sta, WiFiModeAction ap) {
 	WiFiNetworkInfo &apInfo	 = DATA->ap;
 	bool reenableSTA		 = false;
 	bool reenableAP			 = false;
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+	// Opening the fallback AP must not synchronously retry an offline station.
+	const bool restoreSTA = isConnected();
+#else
+	constexpr bool restoreSTA = true;
+#endif
 
 	if (mode == WIFI_MODE_APSTA) {
 		if (currentMode == WIFI_MODE_STA) {
@@ -133,7 +141,7 @@ bool WiFiClass::modePriv(WiFiMode mode, WiFiModeAction sta, WiFiModeAction ap) {
 	// force checking WiFi mode again (which will update wifi_mode)
 	getMode();
 
-	if (reenableSTA) {
+	if (reenableSTA && restoreSTA) {
 		// restart STA mode from previously used config (if set)
 		if (!restoreSTAConfig(staInfo))
 			LT_EM(WIFI, "Couldn't restore STA mode: %s", staInfo.ssid);
