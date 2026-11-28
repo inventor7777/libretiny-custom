@@ -113,14 +113,11 @@ static void runStationJoin(void *) {
 	vTaskDelete(nullptr);
 }
 
-bool WiFiClass::beginAsync(const char *ssid, const char *passphrase, int32_t channel, const uint8_t *bssid) {
-	StationOperation operation;
-	if (!operation || stationJoinPending())
-		return false;
-	if (!prepareStation(ssid, passphrase, channel) || !saveStationBssid(DATA->sta, bssid))
+static bool startStationJoin(WiFiClass *cls, const uint8_t *bssid) {
+	if (!saveStationBssid(cDATA->sta, bssid))
 		return false;
 
-	stationJoin.wifi = this;
+	stationJoin.wifi = cls;
 	stationJoin.hasBssid = bssid != nullptr;
 	if (bssid)
 		memcpy(stationJoin.bssid, bssid, ETH_ALEN);
@@ -149,18 +146,17 @@ WiFiStatus WiFiClass::begin(
 	if (!operation || stationJoinPending())
 		return WL_CONNECT_FAILED;
 #endif
-	return prepareStation(ssid, passphrase, channel) && reconnect(bssid) ? WL_CONNECTED : WL_CONNECT_FAILED;
-}
-
-bool WiFiClass::prepareStation(const char *ssid, const char *passphrase, int32_t channel) {
 	if (!enableSTA(true))
-		return false;
+		return WL_CONNECT_FAILED;
 	if (!validate(ssid, passphrase))
-		return false;
+		return WL_CONNECT_FAILED;
 
 	LT_HEAP_I();
 
 	WiFiNetworkInfo &info = DATA->sta;
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+	const bool restoring = info.ssid == ssid;
+#endif
 	if (info.ssid != ssid)
 		// free network info, if not called from restoreSTAConfig()
 		resetNetworkInfo(info);
@@ -168,7 +164,7 @@ bool WiFiClass::prepareStation(const char *ssid, const char *passphrase, int32_t
 	if (info.ssid != ssid)
 		info.ssid = strdup(ssid);
 	if (!info.ssid)
-		return false;
+		return WL_CONNECT_FAILED;
 	info.channel = channel;
 	info.auth	 = RTW_SECURITY_OPEN;
 
@@ -176,11 +172,16 @@ bool WiFiClass::prepareStation(const char *ssid, const char *passphrase, int32_t
 		if (info.password != passphrase)
 			info.password = strdup(passphrase);
 		if (!info.password)
-			return false;
+			return WL_CONNECT_FAILED;
 		info.auth = RTW_SECURITY_WPA2_AES_PSK;
 	}
 
-	return true;
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+	// Existing callers use WL_CONNECTED to accept the request before waiting for events.
+	if (!restoring)
+		return startStationJoin(this, bssid) ? WL_CONNECTED : WL_CONNECT_FAILED;
+#endif
+	return reconnect(bssid) ? WL_CONNECTED : WL_CONNECT_FAILED;
 }
 
 bool WiFiClass::config(IPAddress localIP, IPAddress gateway, IPAddress subnet, IPAddress dns1, IPAddress dns2) {
