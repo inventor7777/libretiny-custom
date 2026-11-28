@@ -36,8 +36,11 @@ static rtw_result_t scanHandler(rtw_scan_handler_result_t *result) {
 }
 
 int16_t WiFiClass::scanNetworks(bool async, bool showHidden, bool passive, uint32_t maxMsPerChannel, uint8_t channel) {
-	if (stationJoinPending())
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+	StationOperation operation;
+	if (!operation || stationJoinPending())
 		return WIFI_SCAN_FAILED;
+#endif
 	if (scan && scan->running)
 		return WIFI_SCAN_RUNNING;
 	if (getMode() == WIFI_MODE_NULL)

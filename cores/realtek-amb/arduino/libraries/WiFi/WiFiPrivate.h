@@ -48,9 +48,21 @@ extern void startWifiTask();
 extern void handleRtwEvent(uint16_t event, const char *data, int len, int flags);
 
 #if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+// A join releases this lock while the SDK runs. Conflicting operations can then
+// reject the request or record a shutdown without waiting for association or DHCP.
+class StationOperation {
+  public:
+	explicit StationOperation(TickType_t wait = 0);
+	~StationOperation();
+	explicit operator bool() const { return locked; }
+	void unlock();
+
+  private:
+	bool locked;
+};
+
 bool stationJoinPending();
-#else
-static constexpr bool stationJoinPending() { return false; }
+bool deferStationShutdown(bool disconnect, bool wifiOff, WiFiMode mode = WIFI_MODE_MAX);
 #endif
 
 #define WLAN0_NETIF &xnetif[RTW_STA_INTERFACE]

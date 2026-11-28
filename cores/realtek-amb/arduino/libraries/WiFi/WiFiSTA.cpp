@@ -5,10 +5,19 @@
 
 static bool connectStation(WiFiClass *cls, const uint8_t *bssid, EventInfo &eventInfo);
 
-#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
-#include <atomic>
+static bool saveStationBssid(WiFiNetworkInfo &info, const uint8_t *bssid) {
+	if (!bssid || info.bssid == bssid)
+		return true;
+	if (!info.bssid)
+		info.bssid = static_cast<uint8_t *>(malloc(ETH_ALEN));
+	if (!info.bssid)
+		return false;
+	memcpy(info.bssid, bssid, ETH_ALEN);
+	return true;
+}
 
-static std::atomic<bool> joinPending{false};
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+static SemaphoreHandle_t stationMutex = xSemaphoreCreateRecursiveMutex();
 
 struct StationJoin {
 	WiFiClass *wifi;
@@ -16,21 +25,58 @@ struct StationJoin {
 	uint8_t bssid[ETH_ALEN];
 };
 
-static StationJoin stationJoin;
+struct StationShutdown {
+	bool disconnect;
+	bool wifiOff;
+	WiFiMode mode = WIFI_MODE_MAX;
+};
 
-bool stationJoinPending() {
-	return joinPending.load();
+static StationJoin stationJoin;
+static StationShutdown stationShutdown;
+static TaskHandle_t stationWorker;
+
+StationOperation::StationOperation(TickType_t wait)
+	: locked(stationMutex && xSemaphoreTakeRecursive(stationMutex, wait) == pdTRUE) {}
+
+StationOperation::~StationOperation() {
+	unlock();
 }
 
-static void runStationJoin(void *arg) {
-	const StationJoin &join = *static_cast<StationJoin *>(arg);
-	const uint8_t *bssid = join.hasBssid ? join.bssid : nullptr;
+void StationOperation::unlock() {
+	if (locked) {
+		locked = false;
+		xSemaphoreGiveRecursive(stationMutex);
+	}
+}
+
+bool stationJoinPending() {
+	return stationWorker && stationWorker != xTaskGetCurrentTaskHandle();
+}
+
+bool deferStationShutdown(bool disconnect, bool wifiOff, WiFiMode mode) {
+	taskENTER_CRITICAL();
+	const bool deferred = stationJoinPending();
+	if (deferred) {
+		stationShutdown.disconnect |= disconnect;
+		stationShutdown.wifiOff |= wifiOff;
+		if (mode != WIFI_MODE_MAX)
+			stationShutdown.mode = mode;
+	}
+	taskEXIT_CRITICAL();
+	return deferred;
+}
+
+static void runStationJoin(void *) {
+	// The submitting task sets stationWorker before releasing the lock.
+	{ StationOperation operation(portMAX_DELAY); }
+	WiFiClass *wifi = stationJoin.wifi;
+	const uint8_t *bssid = stationJoin.hasBssid ? stationJoin.bssid : nullptr;
 	EventInfo eventInfo = {};
-	bool connected = connectStation(join.wifi, bssid, eventInfo);
+	bool connected = connectStation(wifi, bssid, eventInfo);
 	EventId event = ARDUINO_EVENT_WIFI_STA_GOT_IP;
 	if (!connected) {
 		auto &failure = eventInfo.wifi_sta_disconnected;
-		const char *ssid = static_cast<WiFiData *>(join.wifi->data)->sta.ssid;
+		const char *ssid = static_cast<WiFiData *>(wifi->data)->sta.ssid;
 		failure.ssid_len = strlen(ssid);
 		memcpy(failure.ssid, ssid, failure.ssid_len);
 		if (bssid)
@@ -38,9 +84,56 @@ static void runStationJoin(void *arg) {
 		failure.reason = WIFI_REASON_CONNECTION_FAIL;
 		event = ARDUINO_EVENT_WIFI_STA_DISCONNECTED;
 	}
-	joinPending.store(false);
-	wifi_indication(WIFI_EVENT_CONNECT, (char *)&eventInfo, event, -2);
+
+	bool cancelled = false;
+	{
+		StationOperation operation(portMAX_DELAY);
+		for (;;) {
+			taskENTER_CRITICAL();
+			const StationShutdown shutdown = stationShutdown;
+			if (!shutdown.disconnect && shutdown.mode == WIFI_MODE_MAX) {
+				stationWorker = nullptr;
+				operation.unlock();
+				taskEXIT_CRITICAL();
+				break;
+			}
+			stationShutdown = {};
+			taskEXIT_CRITICAL();
+
+			// A separate mode-off request can arrive while disconnect is running.
+			cancelled = true;
+			if (shutdown.disconnect)
+				wifi->disconnect(shutdown.wifiOff && shutdown.mode == WIFI_MODE_MAX);
+			if (shutdown.mode != WIFI_MODE_MAX)
+				wifi->mode(shutdown.mode);
+		}
+	}
+	if (!cancelled)
+		wifi_indication(WIFI_EVENT_CONNECT, (char *)&eventInfo, event, -2);
 	vTaskDelete(nullptr);
+}
+
+bool WiFiClass::beginAsync(const char *ssid, const char *passphrase, int32_t channel, const uint8_t *bssid) {
+	StationOperation operation;
+	if (!operation || stationJoinPending())
+		return false;
+	if (!prepareStation(ssid, passphrase, channel) || !saveStationBssid(DATA->sta, bssid))
+		return false;
+
+	stationJoin.wifi = this;
+	stationJoin.hasBssid = bssid != nullptr;
+	if (bssid)
+		memcpy(stationJoin.bssid, bssid, ETH_ALEN);
+	TaskHandle_t worker;
+	if (xTaskCreate(runStationJoin, "wifijoin", 1024, nullptr, tskIDLE_PRIORITY + 1, &worker) == pdPASS) {
+		taskENTER_CRITICAL();
+		stationWorker = worker;
+		taskEXIT_CRITICAL();
+		return true;
+	}
+
+	LT_EM(WIFI, "Failed to create WiFi join task");
+	return false;
 }
 #endif
 
@@ -51,19 +144,23 @@ WiFiStatus WiFiClass::begin(
 	const uint8_t *bssid,
 	bool connect
 ) {
-	if (stationJoinPending())
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+	StationOperation operation;
+	if (!operation || stationJoinPending())
 		return WL_CONNECT_FAILED;
+#endif
+	return prepareStation(ssid, passphrase, channel) && reconnect(bssid) ? WL_CONNECTED : WL_CONNECT_FAILED;
+}
+
+bool WiFiClass::prepareStation(const char *ssid, const char *passphrase, int32_t channel) {
 	if (!enableSTA(true))
-		return WL_CONNECT_FAILED;
+		return false;
 	if (!validate(ssid, passphrase))
-		return WL_CONNECT_FAILED;
+		return false;
 
 	LT_HEAP_I();
 
 	WiFiNetworkInfo &info = DATA->sta;
-#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
-	const bool restoring = info.ssid == ssid;
-#endif
 	if (info.ssid != ssid)
 		// free network info, if not called from restoreSTAConfig()
 		resetNetworkInfo(info);
@@ -71,7 +168,7 @@ WiFiStatus WiFiClass::begin(
 	if (info.ssid != ssid)
 		info.ssid = strdup(ssid);
 	if (!info.ssid)
-		return WL_CONNECT_FAILED;
+		return false;
 	info.channel = channel;
 	info.auth	 = RTW_SECURITY_OPEN;
 
@@ -79,36 +176,19 @@ WiFiStatus WiFiClass::begin(
 		if (info.password != passphrase)
 			info.password = strdup(passphrase);
 		if (!info.password)
-			return WL_CONNECT_FAILED;
+			return false;
 		info.auth = RTW_SECURITY_WPA2_AES_PSK;
 	}
 
-#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
-	if (!restoring) {
-		stationJoin.wifi = this;
-		stationJoin.hasBssid = bssid != nullptr;
-		if (bssid)
-			memcpy(stationJoin.bssid, bssid, ETH_ALEN);
-		joinPending.store(true);
-		if (xTaskCreate(runStationJoin, "wifijoin", 1024, &stationJoin, tskIDLE_PRIORITY + 1, nullptr) == pdPASS) {
-			// ESPHome's LibreTiny backend expects WL_CONNECTED when the request starts.
-			return WL_CONNECTED;
-		}
-		joinPending.store(false);
-		LT_EM(WIFI, "Failed to create WiFi join task");
-		return WL_CONNECT_FAILED;
-	}
-#endif
-
-	if (reconnect(bssid))
-		return WL_CONNECTED;
-	else
-		return WL_CONNECT_FAILED;
+	return true;
 }
 
 bool WiFiClass::config(IPAddress localIP, IPAddress gateway, IPAddress subnet, IPAddress dns1, IPAddress dns2) {
-	if (stationJoinPending())
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+	StationOperation operation;
+	if (!operation || stationJoinPending())
 		return false;
+#endif
 	if (!enableSTA(true))
 		return false;
 	WiFiNetworkInfo &info = DATA->sta;
@@ -144,7 +224,12 @@ static void set_pscan_channel(uint8_t channel, bool enable) {
 }
 
 bool WiFiClass::reconnect(const uint8_t *bssid) {
-	if (stationJoinPending())
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+	StationOperation operation;
+	if (!operation || stationJoinPending())
+		return false;
+#endif
+	if (!saveStationBssid(DATA->sta, bssid))
 		return false;
 	EventInfo eventInfo = {};
 	if (!connectStation(this, bssid, eventInfo))
@@ -178,13 +263,6 @@ static bool connectStation(WiFiClass *cls, const uint8_t *bssid, EventInfo &even
 			NULL
 		);
 	} else {
-		if (info.bssid != bssid) {
-			if (!info.bssid)
-				info.bssid = (uint8_t *)malloc(ETH_ALEN);
-			if (!info.bssid)
-				goto error;
-			memcpy(info.bssid, bssid, ETH_ALEN);
-		}
 		// If we have both BSSID and channel, use partial scan for faster connection
 		if (info.channel > 0) {
 			set_pscan_channel(info.channel, true);
@@ -240,8 +318,13 @@ error:
 }
 
 bool WiFiClass::disconnect(bool wifiOff) {
-	if (stationJoinPending())
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+	if (deferStationShutdown(true, wifiOff))
+		return true;
+	StationOperation operation;
+	if (!operation || stationJoinPending())
 		return false;
+#endif
 	free(DATA->sta.ssid);
 	DATA->sta.ssid = NULL;
 	int ret		   = wifi_disconnect();

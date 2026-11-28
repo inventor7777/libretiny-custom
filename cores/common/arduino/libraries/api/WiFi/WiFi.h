@@ -34,6 +34,10 @@
 #include <WiFiServer.h>
 #include <WiFiUdp.h>
 
+#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+#define LT_HAS_WIFI_ASYNC_JOIN 1
+#endif
+
 class WiFiClass {
   public:
 	// must be public for WiFiEvents & WiFiScan static handlers
@@ -97,7 +101,14 @@ class WiFiClass {
 	void removeEvent(uint16_t id);
 	static void postEvent(EventId eventId, EventInfo eventInfo);
 
+  private:
+	bool prepareStation(const char *ssid, const char *passphrase, int32_t channel);
+
   public: /* WiFiSTA.cpp */
+#ifdef LT_HAS_WIFI_ASYNC_JOIN
+	// Returns whether the request was accepted. The result is reported by a Wi-Fi event.
+	bool beginAsync(const char *ssid, const char *passphrase = nullptr, int32_t channel = 0, const uint8_t *bssid = nullptr);
+#endif
 	WiFiStatus begin(
 		const char *ssid,
 		const char *passphrase = NULL,
