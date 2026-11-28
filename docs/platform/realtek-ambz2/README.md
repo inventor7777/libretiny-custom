@@ -21,6 +21,10 @@ Resources:
 - [Realtek Ameba-ZII datasheet v0.8](https://web.archive.org/web/20230523175304if_/https://cetest02.cn-bj.ufileos.com/100001_2110255103/RTL872xZ2%20IC%20Datasheet.pdf)
 - [Realtek Ameba-ZII application note v1.5](https://web.archive.org/web/20221109080820if_/https://cetest02.cn-bj.ufileos.com/100001_2110255103/Ameba%20Z2%20Application%20Note.pdf)
 
+## Wi-Fi station joins
+
+On RTL8720C, `WiFi.begin()` runs the station join and DHCP in a background task. A return value of `WL_CONNECTED` means the request was accepted. Use `ARDUINO_EVENT_WIFI_STA_GOT_IP` to detect when the station has an IP address, or `ARDUINO_EVENT_WIFI_STA_DISCONNECTED` to detect a failed join. A disconnect or station shutdown requested during a join runs after the SDK returns. Explicit `WiFi.reconnect()` and restoration of an active station during a mode change remain synchronous.
+
 ## Finding your board
 
 {%

@@ -47,7 +47,7 @@ extern WiFiAuthMode securityTypeToAuthMode(uint8_t type);
 extern void startWifiTask();
 extern void handleRtwEvent(uint16_t event, const char *data, int len, int flags);
 
-#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+#if LT_RTL8720C
 // A join releases this lock while the SDK runs. Conflicting operations can then
 // reject the request or record a shutdown without waiting for association or DHCP.
 class StationOperation {

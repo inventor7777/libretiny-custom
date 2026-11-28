@@ -123,7 +123,6 @@ Options for controlling default UART log output.
 - `LT_AUTO_DOWNLOAD_REBOOT` (1) - automatically reboot into "download mode" after detecting a flashing protocol command; [read more](../flashing/tools/adr.md)
 - `LT_BUILD_TIMESTAMP` (`__DATE__ " " __TIME__`) - overrides the compile timestamp logged at boot and returned by `lt_get_build_timestamp()` for deterministic builds; strings need quoting: `-D LT_BUILD_TIMESTAMP='"Jan  1 2024 00:00:00"'`
 - `LT_BK_NOHT_RSSI_THRESHOLD` (-100) - BK72xx only - threshold for disabling HT capability during Wi-Fi connection (RSSI in dBm)
-- `LT_WIFI_ASYNC_JOIN` (undefined) - RTL8720C only. Define this flag to run the station join and DHCP from `WiFi.begin()` in a worker. With the flag enabled, `WL_CONNECTED` means the worker accepted the request. Wait for `ARDUINO_EVENT_WIFI_STA_GOT_IP` or `ARDUINO_EVENT_WIFI_STA_DISCONNECTED` for the result. A disconnect or station shutdown requested during a join runs after the SDK returns. Explicit `reconnect()` and restoration of an active station during a mode change remain synchronous.
 
 ### Family configuration
 

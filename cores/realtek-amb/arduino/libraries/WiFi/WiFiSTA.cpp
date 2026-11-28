@@ -16,7 +16,7 @@ static bool saveStationBssid(WiFiNetworkInfo &info, const uint8_t *bssid) {
 	return true;
 }
 
-#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+#if LT_RTL8720C
 static SemaphoreHandle_t stationMutex = xSemaphoreCreateRecursiveMutex();
 
 struct StationJoin {
@@ -141,7 +141,7 @@ WiFiStatus WiFiClass::begin(
 	const uint8_t *bssid,
 	bool connect
 ) {
-#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+#if LT_RTL8720C
 	StationOperation operation;
 	if (!operation || stationJoinPending())
 		return WL_CONNECT_FAILED;
@@ -154,7 +154,7 @@ WiFiStatus WiFiClass::begin(
 	LT_HEAP_I();
 
 	WiFiNetworkInfo &info = DATA->sta;
-#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+#if LT_RTL8720C
 	const bool restoring = info.ssid == ssid;
 #endif
 	if (info.ssid != ssid)
@@ -176,7 +176,7 @@ WiFiStatus WiFiClass::begin(
 		info.auth = RTW_SECURITY_WPA2_AES_PSK;
 	}
 
-#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+#if LT_RTL8720C
 	// Existing callers use WL_CONNECTED to accept the request before waiting for events.
 	if (!restoring)
 		return startStationJoin(this, bssid) ? WL_CONNECTED : WL_CONNECT_FAILED;
@@ -185,7 +185,7 @@ WiFiStatus WiFiClass::begin(
 }
 
 bool WiFiClass::config(IPAddress localIP, IPAddress gateway, IPAddress subnet, IPAddress dns1, IPAddress dns2) {
-#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+#if LT_RTL8720C
 	StationOperation operation;
 	if (!operation || stationJoinPending())
 		return false;
@@ -225,7 +225,7 @@ static void set_pscan_channel(uint8_t channel, bool enable) {
 }
 
 bool WiFiClass::reconnect(const uint8_t *bssid) {
-#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+#if LT_RTL8720C
 	StationOperation operation;
 	if (!operation || stationJoinPending())
 		return false;
@@ -319,7 +319,7 @@ error:
 }
 
 bool WiFiClass::disconnect(bool wifiOff) {
-#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+#if LT_RTL8720C
 	if (deferStationShutdown(true, wifiOff))
 		return true;
 	StationOperation operation;

@@ -9,7 +9,7 @@ int32_t WiFiClass::channel() {
 }
 
 bool WiFiClass::modePriv(WiFiMode mode, WiFiModeAction sta, WiFiModeAction ap) {
-#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+#if LT_RTL8720C
 	if (!(mode & WIFI_MODE_STA) && deferStationShutdown(false, false, mode))
 		return true;
 	StationOperation operation;
@@ -31,7 +31,7 @@ bool WiFiClass::modePriv(WiFiMode mode, WiFiModeAction sta, WiFiModeAction ap) {
 	WiFiNetworkInfo &apInfo	 = DATA->ap;
 	bool reenableSTA		 = false;
 	bool reenableAP			 = false;
-#if LT_RTL8720C && defined(LT_WIFI_ASYNC_JOIN)
+#if LT_RTL8720C
 	// Opening a fallback AP should not replay a failed station join synchronously.
 	const bool restoreSTA = isConnected();
 #else
