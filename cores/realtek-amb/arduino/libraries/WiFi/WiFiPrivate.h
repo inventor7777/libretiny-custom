@@ -14,7 +14,6 @@ extern "C" {
 
 #include <FreeRTOS.h>
 #include <autoconf.h>
-#include <dhcp/dhcps.h>
 #include <lwip/api.h>
 #include <lwip/dns.h>
 #include <lwip/err.h>
@@ -62,7 +61,12 @@ class StationOperation {
 };
 
 bool stationJoinPending();
-bool deferStationShutdown(bool disconnect, bool wifiOff, WiFiMode mode = WIFI_MODE_MAX);
+bool stationJoinReady();
+WiFiMode pendingStationMode();
+bool deferStationMode(WiFiMode mode);
+void invalidateStationJoin();
+bool isCurrentStationJoin(uint32_t generation);
+void postStationJoinEvent(EventId event, EventInfo &info, uint32_t generation);
 #endif
 
 #define WLAN0_NETIF &xnetif[RTW_STA_INTERFACE]

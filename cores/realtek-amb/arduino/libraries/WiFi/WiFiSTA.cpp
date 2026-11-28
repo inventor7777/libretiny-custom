@@ -3,7 +3,15 @@
 #include "WiFiPrivate.h"
 #include <libretiny.h>
 
-static bool connectStation(WiFiClass *cls, const uint8_t *bssid, EventInfo &eventInfo);
+#if LT_RTL8720C
+#include <lwip/dhcp.h>
+#include <lwip/netifapi.h>
+#include <lwip/prot/dhcp.h>
+
+extern "C" void rtw_wakelock_timeout(uint32_t timeout);
+#endif
+
+static bool connectStation(WiFiClass *cls, const uint8_t *bssid, EventInfo &eventInfo, bool async = false);
 
 static bool saveStationBssid(WiFiNetworkInfo &info, const uint8_t *bssid) {
 	if (!bssid || info.bssid == bssid)
@@ -20,20 +28,17 @@ static bool saveStationBssid(WiFiNetworkInfo &info, const uint8_t *bssid) {
 static SemaphoreHandle_t stationMutex = xSemaphoreCreateRecursiveMutex();
 
 struct StationJoin {
-	WiFiClass *wifi;
+	TickType_t started;
 	bool hasBssid;
 	uint8_t bssid[ETH_ALEN];
 };
 
-struct StationShutdown {
-	bool disconnect;
-	bool wifiOff;
-	WiFiMode mode = WIFI_MODE_MAX;
-};
-
 static StationJoin stationJoin;
-static StationShutdown stationShutdown;
 static TaskHandle_t stationWorker;
+static uint32_t stationGeneration;
+static bool stationReady = true;
+static bool stationCancelled;
+static WiFiMode stationRequestedMode = WIFI_MODE_MAX;
 
 StationOperation::StationOperation(TickType_t wait)
 	: locked(stationMutex && xSemaphoreTakeRecursive(stationMutex, wait) == pdTRUE) {}
@@ -53,30 +58,100 @@ bool stationJoinPending() {
 	return stationWorker && stationWorker != xTaskGetCurrentTaskHandle();
 }
 
-bool deferStationShutdown(bool disconnect, bool wifiOff, WiFiMode mode) {
+bool stationJoinReady() {
 	taskENTER_CRITICAL();
-	const bool deferred = stationJoinPending();
+	const bool ready = stationReady;
+	taskEXIT_CRITICAL();
+	return ready;
+}
+
+WiFiMode pendingStationMode() {
+	taskENTER_CRITICAL();
+	const auto mode = stationJoinPending() ? stationRequestedMode : WIFI_MODE_MAX;
+	taskEXIT_CRITICAL();
+	return mode;
+}
+
+void invalidateStationJoin() {
+	taskENTER_CRITICAL();
+	++stationGeneration;
+	taskEXIT_CRITICAL();
+}
+
+bool isCurrentStationJoin(uint32_t generation) {
+	taskENTER_CRITICAL();
+	const bool current = generation == stationGeneration;
+	taskEXIT_CRITICAL();
+	return current;
+}
+
+static void cancelStationJoin() {
+	stationCancelled = true;
+	++stationGeneration;
+}
+
+bool deferStationMode(WiFiMode mode) {
+	taskENTER_CRITICAL();
+	const bool deferred = stationJoinPending() && (!(mode & WIFI_MODE_STA) || stationRequestedMode != WIFI_MODE_MAX);
 	if (deferred) {
-		stationShutdown.disconnect |= disconnect;
-		stationShutdown.wifiOff |= wifiOff;
-		if (mode != WIFI_MODE_MAX)
-			stationShutdown.mode = mode;
+		stationRequestedMode = mode;
+		cancelStationJoin();
 	}
 	taskEXIT_CRITICAL();
 	return deferred;
 }
 
+static bool stationJoinCancelled() {
+	taskENTER_CRITICAL();
+	const bool cancelled = stationCancelled;
+	taskEXIT_CRITICAL();
+	return cancelled;
+}
+
+static err_t stationDhcpStatus(struct netif *netif) {
+	auto *dhcp = netif_dhcp_data(netif);
+	if (!netif_is_link_up(netif) || !dhcp || dhcp->state == DHCP_STATE_OFF)
+		return ERR_CONN;
+	return dhcp_supplied_address(netif) ? ERR_OK : ERR_INPROGRESS;
+}
+
+static bool waitForStationDhcp() {
+	// Leave time to release the radio before ESPHome's 46-second join deadline.
+	const TickType_t timeout = pdMS_TO_TICKS(35000);
+	auto *netif = NETIF_RTW_STA;
+	if (stationJoinCancelled() || xTaskGetTickCount() - stationJoin.started >= timeout)
+		return false;
+	rtw_wakelock_timeout(4000);
+	if (netifapi_netif_set_addr(netif, IP4_ADDR_ANY4, IP4_ADDR_ANY4, IP4_ADDR_ANY4) != ERR_OK ||
+		netifapi_netif_set_up(netif) != ERR_OK ||
+		netifapi_dhcp_start(netif) != ERR_OK)
+		return false;
+
+	while (!stationJoinCancelled() && xTaskGetTickCount() - stationJoin.started < timeout) {
+		const err_t result = netifapi_netif_common(netif, nullptr, stationDhcpStatus);
+		if (result == ERR_OK)
+			return true;
+		if (result != ERR_INPROGRESS)
+			break;
+		vTaskDelay(pdMS_TO_TICKS(100));
+	}
+	netifapi_dhcp_stop(netif);
+	return false;
+}
+
 static void runStationJoin(void *) {
-	// The submitting task sets stationWorker before releasing the lock.
-	{ StationOperation operation(portMAX_DELAY); }
-	WiFiClass *wifi = stationJoin.wifi;
+	uint32_t generation;
+	{
+		StationOperation operation(portMAX_DELAY);
+		generation = stationGeneration;
+	}
 	const uint8_t *bssid = stationJoin.hasBssid ? stationJoin.bssid : nullptr;
 	EventInfo eventInfo = {};
-	bool connected = connectStation(wifi, bssid, eventInfo);
+	const bool connected = !stationJoinCancelled() && connectStation(&WiFi, bssid, eventInfo, true);
 	EventId event = ARDUINO_EVENT_WIFI_STA_GOT_IP;
-	if (!connected) {
+	if (!connected && !stationJoinCancelled()) {
 		auto &failure = eventInfo.wifi_sta_disconnected;
-		const char *ssid = static_cast<WiFiData *>(wifi->data)->sta.ssid;
+		const char *ssid = static_cast<WiFiData *>(WiFi.data)->sta.ssid;
 		failure.ssid_len = strlen(ssid);
 		memcpy(failure.ssid, ssid, failure.ssid_len);
 		if (bssid)
@@ -85,45 +160,49 @@ static void runStationJoin(void *) {
 		event = ARDUINO_EVENT_WIFI_STA_DISCONNECTED;
 	}
 
-	bool cancelled = false;
+	bool cancelled;
 	{
 		StationOperation operation(portMAX_DELAY);
+		bool disconnected = false;
+		WiFiMode applied = WIFI_MODE_MAX;
 		for (;;) {
 			taskENTER_CRITICAL();
-			const StationShutdown shutdown = stationShutdown;
-			if (!shutdown.disconnect && shutdown.mode == WIFI_MODE_MAX) {
+			cancelled = stationCancelled;
+			const WiFiMode requested = stationRequestedMode;
+			if ((!cancelled || disconnected) && applied == requested) {
+				stationReady = connected && !cancelled;
+				stationRequestedMode = WIFI_MODE_MAX;
 				stationWorker = nullptr;
-				operation.unlock();
 				taskEXIT_CRITICAL();
 				break;
 			}
-			stationShutdown = {};
 			taskEXIT_CRITICAL();
-
-			// A separate mode-off request can arrive while disconnect is running.
-			cancelled = true;
-			if (shutdown.disconnect)
-				wifi->disconnect(shutdown.wifiOff && shutdown.mode == WIFI_MODE_MAX);
-			if (shutdown.mode != WIFI_MODE_MAX)
-				wifi->mode(shutdown.mode);
+			// Keep the requested mode visible while the SDK applies it.
+			if (cancelled && !disconnected) {
+				WiFi.disconnect();
+				disconnected = true;
+				continue;
+			}
+			WiFi.mode(requested);
+			applied = requested;
 		}
 	}
 	if (!cancelled)
-		wifi_indication(WIFI_EVENT_CONNECT, (char *)&eventInfo, event, -2);
+		postStationJoinEvent(event, eventInfo, generation);
 	vTaskDelete(nullptr);
 }
 
-static bool startStationJoin(WiFiClass *cls, const uint8_t *bssid) {
-	if (!saveStationBssid(cDATA->sta, bssid))
-		return false;
-
-	stationJoin.wifi = cls;
+static bool startStationJoin(const uint8_t *bssid) {
+	stationJoin.started = xTaskGetTickCount();
 	stationJoin.hasBssid = bssid != nullptr;
 	if (bssid)
 		memcpy(stationJoin.bssid, bssid, ETH_ALEN);
 	TaskHandle_t worker;
 	if (xTaskCreate(runStationJoin, "wifijoin", 1024, nullptr, tskIDLE_PRIORITY + 1, &worker) == pdPASS) {
 		taskENTER_CRITICAL();
+		++stationGeneration;
+		stationCancelled = false;
+		stationReady = false;
 		stationWorker = worker;
 		taskEXIT_CRITICAL();
 		return true;
@@ -178,8 +257,8 @@ WiFiStatus WiFiClass::begin(
 
 #if LT_RTL8720C
 	// Existing callers use WL_CONNECTED to accept the request before waiting for events.
-	if (!restoring)
-		return startStationJoin(this, bssid) ? WL_CONNECTED : WL_CONNECT_FAILED;
+	if (!restoring && this == &WiFi)
+		return saveStationBssid(info, bssid) && startStationJoin(bssid) ? WL_CONNECTED : WL_CONNECT_FAILED;
 #endif
 	return reconnect(bssid) ? WL_CONNECTED : WL_CONNECT_FAILED;
 }
@@ -229,17 +308,23 @@ bool WiFiClass::reconnect(const uint8_t *bssid) {
 	StationOperation operation;
 	if (!operation || stationJoinPending())
 		return false;
+	invalidateStationJoin();
 #endif
 	if (!saveStationBssid(DATA->sta, bssid))
 		return false;
 	EventInfo eventInfo = {};
 	if (!connectStation(this, bssid, eventInfo))
 		return false;
+#if LT_RTL8720C
+	taskENTER_CRITICAL();
+	stationReady = true;
+	taskEXIT_CRITICAL();
+#endif
 	wifi_indication(WIFI_EVENT_CONNECT, (char *)&eventInfo, ARDUINO_EVENT_WIFI_STA_GOT_IP, -2);
 	return true;
 }
 
-static bool connectStation(WiFiClass *cls, const uint8_t *bssid, EventInfo &eventInfo) {
+static bool connectStation(WiFiClass *cls, const uint8_t *bssid, EventInfo &eventInfo, bool async) {
 	int ret;
 	uint8_t dhcpRet;
 	WiFiNetworkInfo &info = cDATA->sta;
@@ -293,12 +378,25 @@ static bool connectStation(WiFiClass *cls, const uint8_t *bssid, EventInfo &even
 		goto error;
 	}
 
+#if LT_RTL8720C
+	if (async && stationJoinCancelled())
+		goto error;
+#endif
 	// Run DHCP only if not using static IP configuration
 	if (!info.localIP) {
-		dhcpRet = LwIP_DHCP(0, DHCP_START);
+#if LT_RTL8720C
+		if (async)
+			dhcpRet = waitForStationDhcp() ? DHCP_ADDRESS_ASSIGNED : DHCP_TIMEOUT;
+		else
+#endif
+			dhcpRet = LwIP_DHCP(0, DHCP_START);
 		// Feed watchdog after DHCP
 		lt_wdt_feed();
 		if (dhcpRet != DHCP_ADDRESS_ASSIGNED) {
+#if LT_RTL8720C
+			if (async && stationJoinCancelled())
+				goto error;
+#endif
 			LT_EM(WIFI, "DHCP failed; dhcpRet=%d", dhcpRet);
 			wifi_disconnect();
 			goto error;
@@ -320,11 +418,22 @@ error:
 
 bool WiFiClass::disconnect(bool wifiOff) {
 #if LT_RTL8720C
-	if (deferStationShutdown(true, wifiOff))
+	taskENTER_CRITICAL();
+	const bool deferred = stationJoinPending();
+	if (deferred) {
+		if (wifiOff) {
+			const auto mode = stationRequestedMode == WIFI_MODE_MAX ? wifi_mode : stationRequestedMode;
+			stationRequestedMode = WiFiMode(mode & ~WIFI_MODE_STA);
+		}
+		cancelStationJoin();
+	}
+	taskEXIT_CRITICAL();
+	if (deferred)
 		return true;
 	StationOperation operation;
 	if (!operation || stationJoinPending())
 		return false;
+	invalidateStationJoin();
 #endif
 	free(DATA->sta.ssid);
 	DATA->sta.ssid = NULL;

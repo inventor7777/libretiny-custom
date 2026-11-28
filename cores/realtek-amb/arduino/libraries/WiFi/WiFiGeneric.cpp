@@ -10,11 +10,12 @@ int32_t WiFiClass::channel() {
 
 bool WiFiClass::modePriv(WiFiMode mode, WiFiModeAction sta, WiFiModeAction ap) {
 #if LT_RTL8720C
-	if (!(mode & WIFI_MODE_STA) && deferStationShutdown(false, false, mode))
+	if (deferStationMode(mode))
 		return true;
 	StationOperation operation;
 	if (!operation || stationJoinPending())
 		return false;
+	invalidateStationJoin();
 #endif
 	DIAG_PRINTF_DISABLE();
 	startWifiTask();
@@ -171,6 +172,11 @@ error:
 }
 
 WiFiMode WiFiClass::getMode() {
+#if LT_RTL8720C
+	const auto requested = pendingStationMode();
+	if (requested != WIFI_MODE_MAX)
+		return requested;
+#endif
 	if (!DATA->initialized)
 		return WIFI_MODE_NULL;
 	uint8_t wlan0_state = rltk_wlan_running(WLAN0_IDX);
@@ -196,6 +202,10 @@ WiFiMode WiFiClass::getMode() {
 }
 
 WiFiStatus WiFiClass::status() {
+#if LT_RTL8720C
+	if (!stationJoinReady())
+		return WL_DISCONNECTED;
+#endif
 	if (rltk_wlan_is_connected_to_ap() == 0) {
 		return WL_CONNECTED;
 	} else {

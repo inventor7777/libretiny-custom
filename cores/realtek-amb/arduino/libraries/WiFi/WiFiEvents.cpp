@@ -9,6 +9,10 @@
 #include <vector>
 
 #define WIFI_EVENT_MAX_ROW 3
+static constexpr int ARDUINO_EVENT_FLAG = -2;
+#if LT_RTL8720C
+static constexpr int STATION_JOIN_EVENT_FLAG = -3;
+#endif
 
 static xQueueHandle wifiEventQueueHandle = NULL;
 static xTaskHandle wifiEventTaskHandle	 = NULL;
@@ -23,6 +27,9 @@ typedef struct {
 	char *buf;
 	int buf_len;
 	int flags;
+#if LT_RTL8720C
+	uint32_t stationGeneration;
+#endif
 } rtw_event_t;
 
 // reset callbacks
@@ -70,49 +77,74 @@ void wifi_unreg_event_handler(unsigned int event_cmds, rtw_event_handler_t handl
 // TODO queue handling is apparently done all wrong here
 // (passing pointers to pointers in xQueueSend/xQueueReceive)
 
-// function called by wext_wlan_indicate
-void wifi_indication(rtw_event_indicate_t event, char *buf, int buf_len, int flags) {
-	if (event >= WIFI_EVENT_MAX)
+static void dispatchWifiEvent(const rtw_event_t &event) {
+	int flags = event.flags;
+#if LT_RTL8720C
+	if (flags == STATION_JOIN_EVENT_FLAG) {
+		if (!isCurrentStationJoin(event.stationGeneration))
+			return;
+		flags = ARDUINO_EVENT_FLAG;
+	}
+#endif
+	handleRtwEvent(event.event, event.buf, event.buf_len, flags);
+}
+
+static void queueWifiEvent(rtw_event_t event) {
+	if (event.event >= WIFI_EVENT_MAX)
 		return;
 
 	// some drivers pass a value instead of a pointer in buf - discard such buffers
-	if ((uintptr_t)buf < 0x1000)
-		buf = NULL;
+	if ((uintptr_t)event.buf < 0x1000)
+		event.buf = NULL;
 
 	if (wifiEventQueueHandle && wifiEventTaskHandle) {
 		rtw_event_t *ev = (rtw_event_t *)malloc(sizeof(rtw_event_t));
 		if (!ev) {
-			LT_EM(WIFI, "Event %u dropped: no heap for event record", event);
+			LT_EM(WIFI, "Event %u dropped: no heap for event record", event.event);
 			return;
 		}
-		if (buf && buf_len > 0) {
+		*ev = event;
+		bool arduinoEvent = event.flags == ARDUINO_EVENT_FLAG;
+#if LT_RTL8720C
+		arduinoEvent |= event.flags == STATION_JOIN_EVENT_FLAG;
+#endif
+		if (event.buf && event.buf_len > 0) {
 			// copy data to allow freeing from calling scopes
-			size_t copyLen = flags == -2 ? sizeof(EventInfo) : (size_t)buf_len;
-			char *bufCopy  = (char *)malloc(copyLen);
-			if (!bufCopy) {
-				LT_EM(WIFI, "Event %u dropped: no heap for %u byte payload", event, (unsigned)copyLen);
+			size_t copyLen = arduinoEvent ? sizeof(EventInfo) : (size_t)event.buf_len;
+			ev->buf		   = (char *)malloc(copyLen);
+			if (!ev->buf) {
+				LT_EM(WIFI, "Event %u dropped: no heap for %u byte payload", event.event, (unsigned)copyLen);
 				free(ev);
 				return;
 			}
-			memcpy(bufCopy, buf, copyLen);
-			ev->buf = bufCopy;
+			memcpy(ev->buf, event.buf, copyLen);
 		} else {
 			ev->buf = NULL;
+			if (!arduinoEvent)
+				ev->buf_len = 0;
 		}
-		ev->event	= event;
-		ev->buf_len = ev->buf || flags == -2 ? buf_len : 0;
-		ev->flags	= flags;
 		xQueueSend(wifiEventQueueHandle, &ev, portMAX_DELAY);
 	} else {
-		handleRtwEvent(event, buf, buf_len, flags);
+		dispatchWifiEvent(event);
 	}
 }
+
+// function called by wext_wlan_indicate
+void wifi_indication(rtw_event_indicate_t event, char *buf, int buf_len, int flags) {
+	queueWifiEvent({event, buf, buf_len, flags});
+}
+
+#if LT_RTL8720C
+void postStationJoinEvent(EventId event, EventInfo &info, uint32_t generation) {
+	queueWifiEvent({WIFI_EVENT_CONNECT, reinterpret_cast<char *>(&info), event, STATION_JOIN_EVENT_FLAG, generation});
+}
+#endif
 
 static void wifiEventTask(void *arg) {
 	rtw_event_t *data = NULL;
 	for (;;) {
 		if (xQueueReceive(wifiEventQueueHandle, &data, portMAX_DELAY) == pdTRUE) {
-			handleRtwEvent(data->event, data->buf, data->buf_len, data->flags);
+			dispatchWifiEvent(*data);
 			// free memory allocated in wifi_indication
 			free(data->buf);
 			free(data);
@@ -136,7 +168,7 @@ void startWifiTask() {
 void handleRtwEvent(uint16_t event, const char *data, int len, int flags) {
 	if (!pWiFi)
 		return; // failsafe
-	if (flags == -2) {
+	if (flags == ARDUINO_EVENT_FLAG) {
 		// already an Arduino event, just pass it
 		EventId eventId		 = (EventId)len;
 		EventInfo *eventInfo = (EventInfo *)data;
@@ -184,7 +216,16 @@ void handleRtwEvent(uint16_t event, const char *data, int len, int flags) {
 
 		case WIFI_EVENT_FOURWAY_HANDSHAKE_DONE:
 			eventId								  = ARDUINO_EVENT_WIFI_STA_CONNECTED;
+#if LT_RTL8720C
+			// Association can finish before status() reports an IP-ready connection.
+			{
+				rtw_wifi_setting_t setting = {};
+				wifi_get_setting(NETNAME_STA, &setting);
+				ssid = reinterpret_cast<const char *>(setting.ssid);
+			}
+#else
 			ssid								  = pWiFi->SSID();
+#endif
 			eventInfo.wifi_sta_connected.ssid_len = ssid.length();
 			eventInfo.wifi_sta_connected.channel  = pWiFi->channel();
 			eventInfo.wifi_sta_connected.authmode = pWiFi->getEncryption();

@@ -2,14 +2,23 @@
 
 #include "WiFiPrivate.h"
 
+extern "C" {
+#include <dhcp/dhcps.h>
+}
+
 typedef struct {
 	int count;
 	rtw_mac_t mac_list[AP_STA_NUM];
 } client_info_t;
 
 bool WiFiClass::softAP(const char *ssid, const char *passphrase, int channel, bool ssidHidden, int maxClients) {
+#if LT_RTL8720C
+	StationOperation operation;
+	if (!operation || stationJoinPending())
+		return false;
+#endif
 	if (!enableAP(true))
-		return WL_CONNECT_FAILED;
+		return false;
 	if (!validate(ssid, passphrase))
 		return WL_CONNECT_FAILED;
 
@@ -90,6 +99,11 @@ bool WiFiClass::softAP(const char *ssid, const char *passphrase, int channel, bo
 }
 
 bool WiFiClass::softAPConfig(IPAddress localIP, IPAddress gateway, IPAddress subnet) {
+#if LT_RTL8720C
+	StationOperation operation;
+	if (!operation || stationJoinPending())
+		return false;
+#endif
 	if (!enableAP(true))
 		return false;
 	WiFiNetworkInfo &info = DATA->ap;
