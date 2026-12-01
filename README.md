@@ -2,7 +2,9 @@
 
 My fork of LibreTiny. LibreTiny has a lot of rough edges on the RTL87xx chips, and unfortunately for me, I have 30 govee devices using that chip. So, since the maintainer is obviously busy, I forked one version to make upstream PRs and this one which I use on all my esphome libretiny devices.
 
-It includes fixes for the WiFi boot hang, the UART delaying bytes, the PWM mappings esp on active low LEDs, mDNS dropouts, and station link events, with more fixes added as I find issues..
+It includes fixes for the WiFi boot hang, the UART delaying bytes, the PWM mappings esp on active low LEDs, mDNS dropouts, and station link events, with more fixes added as I find issues.
+
+If you use this yourself: This repo will stick around until LibreTiny merges the fixes, but once he merges them, I'll likely delete this repo shortly thereafter.
 
 <small>(formerly LibreTuya)</small>
 
